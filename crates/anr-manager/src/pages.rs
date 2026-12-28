@@ -3,9 +3,12 @@ use crate::app::{App, Info, Msg, Operation};
 use crate::dialogs;
 use crate::widgets::{button, column, group, megabytes, message, pill, row, state_pill, time};
 use anr_core::compat::{Check, State};
-use anr_core::engine::LaunchSetup;
+use anr_core::engine::{LaunchSetup, NO_START};
 use anr_core::model::{Game, LauncherKind};
+use anr_core::optiscaler::Detected;
 use anr_core::package::Kind;
+use anr_core::platform::DLL_OVERRIDES;
+use anr_core::play;
 use anr_core::settings::{Appearance, Channel, LogLevel, Settings};
 use anr_core::state::Activity;
 use relm4::adw::prelude::*;
@@ -192,6 +195,8 @@ fn cover(app: &App, game: &Game, width: i32) -> gtk::Widget {
 fn status(app: &App, info: &Info) -> gtk::Label {
     if app.has_update(info) {
         pill("Update available", "warn")
+    } else if !info.not_loaded.is_empty() {
+        pill("ANR is not loaded", "warn")
     } else if info.installed() {
         pill(&format!("ANR {}", info.version.as_deref().unwrap_or("installed")), "good")
     } else {
@@ -205,9 +210,16 @@ fn games(app: &App, sender: &Sender) -> gtk::Widget {
     let add = send(sender, "Add a game…", None, || Msg::AddGame);
     if app.data.library.games.is_empty() {
         let (title, text) = if app.scanning {
-            ("Searching for games", "Steam, Lutris, Heroic and Bottles")
+            ("Searching for games", if DLL_OVERRIDES { "Steam, Lutris, Heroic and Bottles" } else { "Steam" })
         } else {
-            ("No games found", "Install a game in Steam, Lutris, Heroic or Bottles, or add one by hand")
+            (
+                "No games found",
+                if DLL_OVERRIDES {
+                    "Install a game in Steam, Lutris, Heroic or Bottles, or add one by hand"
+                } else {
+                    "Install a game in Steam, or add the folder of any other game"
+                },
+            )
         };
         return message("applications-games-symbolic", title, text, Some(&add));
     }
@@ -215,7 +227,7 @@ fn games(app: &App, sender: &Sender) -> gtk::Widget {
     let bar = adw::WrapBox::builder().child_spacing(8).line_spacing(8).build();
     let search = gtk::SearchEntry::builder().placeholder_text("Search").hexpand(true).build();
     search.set_text(&app.search.borrow());
-    let filter = gtk::DropDown::from_strings(&FILTERS);
+    let filter = gtk::DropDown::from_strings(FILTERS);
     filter.set_selected(app.filter.get());
     filter.set_tooltip_text(Some("Show only"));
     bar.append(&filter);
@@ -289,8 +301,11 @@ fn games(app: &App, sender: &Sender) -> gtk::Widget {
     column(&[content.upcast()])
 }
 
-const FILTERS: [&str; 9] =
-    ["All games", "With ANR", "Updates", "Need attention", "Steam", "Lutris", "Heroic", "Bottles", "Added by hand"];
+const FILTERS: &[&str] = if DLL_OVERRIDES {
+    &["All games", "With ANR", "Updates", "Need attention", "Steam", "Added by hand", "Lutris", "Heroic", "Bottles"]
+} else {
+    &["All games", "With ANR", "Updates", "Need attention", "Steam", "Added by hand"]
+};
 
 /// Positions in [`FILTERS`] that a game belongs to.
 fn matching_filters(app: &App, game: &Game, info: &Info) -> Vec<u32> {
@@ -301,15 +316,19 @@ fn matching_filters(app: &App, game: &Game, info: &Info) -> Vec<u32> {
         app.has_update(info),
         matches!(info.report.state, State::Unsupported | State::Unknown),
         has(LauncherKind::Steam),
+        has(LauncherKind::Manual),
         has(LauncherKind::Lutris),
         has(LauncherKind::Heroic),
         has(LauncherKind::Bottles),
-        has(LauncherKind::Manual),
     ];
     (0..).zip(tests).filter_map(|(i, matches)| matches.then_some(i)).collect()
 }
 
 // Details
+
+/// Shown when a launcher setting is missing.
+const NOT_LOADED: &str = "ANR is installed, but the game's launch setting does not load it, so the game runs without ANR. \
+                          Reinstall ANR to set it again";
 
 fn check_row(title: &str, check: &Check) -> adw::ActionRow {
     let row = row(title, &check.text);
@@ -354,18 +373,51 @@ fn details(app: &App, sender: &Sender) -> gtk::Widget {
         about.push(row("Available version", latest.version()));
     }
 
+    if let Some(old) = &info.old_proton {
+        let name = old.as_deref().unwrap_or("chosen by Steam");
+        let place = row("Proton before ANR", name);
+        let (game_id, old) = (game.id.clone(), old.clone());
+        let back = Operation::Proton { game: game_id, name: old };
+        let button = send(sender, "Put back", None, move || Msg::Run(back.clone()));
+        button.set_valign(gtk::Align::Center);
+        button.set_sensitive(app.busy.is_none());
+        place.add_suffix(&button);
+        about.push(place);
+    }
+
     let mut checks = vec![
         check_row("Graphics card", &report.gpu),
         check_row("Launcher", &report.launcher),
-        check_row("Wine or Proton", &report.tool),
         check_row("OptiScaler", &report.optiscaler),
         check_row("Graphics API", &report.api),
     ];
+    if DLL_OVERRIDES {
+        checks.insert(2, check_row("Wine or Proton", &report.tool));
+    }
     let package = report.package.map_or("Cannot be decided".into(), |k| k.to_string());
     checks.push(row("Package", &package));
     let mut children = vec![head.upcast(), group("About", &about).upcast(), group("Compatibility", &checks).upcast()];
-    if !report.limitations.is_empty() {
-        let rows: Vec<_> = report.limitations.iter().map(|l| row(l, "")).collect();
+    let mut hints: Vec<_> = report.limitations.iter().map(String::as_str).collect();
+    if matches!(&report.detected, Some(Detected::Anr(anr)) if anr.proxy.is_some()) {
+        hints.push(NO_START);
+    }
+    let not_loaded = info.not_loaded.join("; ");
+    if !not_loaded.is_empty() {
+        hints.insert(0, NOT_LOADED);
+    }
+    if !hints.is_empty() {
+        let rows: Vec<_> =
+            hints.into_iter().map(|hint| row(hint, if hint == NOT_LOADED { &not_loaded } else { "" })).collect();
+        if let Some(name) = &info.other_proton {
+            let hint = rows.iter().find(|r| r.title().contains("uses Proton build"));
+            let operation = Operation::Proton { game: game.id.clone(), name: Some(name.clone()) };
+            let button = send(sender, &format!("Use {name}"), None, move || Msg::Run(operation.clone()));
+            button.set_valign(gtk::Align::Center);
+            button.set_sensitive(app.busy.is_none());
+            if let Some(hint) = hint {
+                hint.add_suffix(&button);
+            }
+        }
         children.push(group("Good to know", &rows).upcast());
     }
     if !info.points.is_empty() {
@@ -382,10 +434,13 @@ fn details(app: &App, sender: &Sender) -> gtk::Widget {
                 restore.connect_clicked(move |b| {
                     let Some(window) = b.root().and_downcast::<adw::ApplicationWindow>() else { return };
                     let operation = Operation::Restore { game: game_id.clone(), id, launch: LaunchSetup::Automatic };
-                    let body = "ANR's and OptiScaler's files and the launch setting go back to that time. \
-                                The current state is saved as a new recovery point first.";
+                    let what = if DLL_OVERRIDES { "files and the launch setting go" } else { "files go" };
+                    let body = format!(
+                        "ANR's and OptiScaler's {what} back to that time. The current state is saved as a new \
+                         recovery point first."
+                    );
                     let accept = ("Restore", adw::ResponseAppearance::Destructive);
-                    dialogs::confirm(&window, &sender, "Restore this recovery point?", body, accept, operation);
+                    dialogs::confirm(&window, &sender, "Restore this recovery point?", &body, accept, operation);
                 });
                 row.add_suffix(&restore);
                 row
@@ -403,6 +458,11 @@ fn actions(app: &App, sender: &Sender, game: &Game, info: &Info) -> gtk::Widget 
         button.set_sensitive(enabled && app.busy.is_none());
         bar.append(&button);
     };
+    if play::playable(game).is_some() {
+        let game_id = id();
+        let class = info.installed().then_some("suggested-action");
+        add(send(sender, "Play", class, move || Msg::Run(Operation::Play { game: game_id.clone() })), true);
+    }
     let game_id = id();
     if info.installed() {
         let label = if app.has_update(info) { "Update…" } else { "Reinstall…" };
@@ -415,8 +475,12 @@ fn actions(app: &App, sender: &Sender, game: &Game, info: &Info) -> gtk::Widget 
         remove.add_css_class("destructive-action");
         remove.connect_clicked(move |b| {
             let Some(window) = b.root().and_downcast::<adw::ApplicationWindow>() else { return };
-            let body = "The official uninstaller removes ANR, and its launch setting is taken out. \
-                        Your other launch options stay. A recovery point is made first.";
+            let body = if DLL_OVERRIDES {
+                "The official uninstaller removes ANR, and its launch setting is taken out. Your other launch options \
+                 stay. A recovery point is made first."
+            } else {
+                "The official uninstaller removes ANR. A recovery point is made first."
+            };
             let operation = Operation::Remove { game: game_id.clone(), launch: LaunchSetup::Automatic };
             let accept = ("Remove", adw::ResponseAppearance::Destructive);
             dialogs::confirm(&window, &sender_remove, &format!("Remove ANR from {name}?"), body, accept, operation);
@@ -467,6 +531,14 @@ fn executable_row(sender: &Sender, game: &Game) -> adw::ActionRow {
 
 /// Opens a folder in the file manager.
 fn open(path: &Path) {
+    #[cfg(windows)]
+    if path.is_dir() {
+        // GTK asks for a program that opens folders, which Windows does not list.
+        if let Err(e) = std::process::Command::new("explorer.exe").arg(path).spawn() {
+            tracing::warn!("cannot open the folder: {e}");
+        }
+        return;
+    }
     if let Some(data_dirs) = std::env::var_os("ANR_MANAGER_HOST_DATA_DIRS") {
         return open_from_appimage(path, &data_dirs);
     }

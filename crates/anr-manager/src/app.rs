@@ -6,10 +6,11 @@ use anr_core::compat::{self, Report};
 use anr_core::discovery::{self, Library};
 use anr_core::engine::{Engine, InstallOptions, LaunchSetup, Outcome, Progress};
 use anr_core::gpu::{self, Gpu};
-use anr_core::model::Game;
+use anr_core::model::{Game, LauncherKind};
 use anr_core::optiscaler::Detected;
 use anr_core::package::Kind;
 use anr_core::paths::Paths;
+use anr_core::play::Watch;
 use anr_core::releases::{self, DownloadProgress, Release, ReleaseClient};
 use anr_core::settings::{Appearance, Settings};
 use anr_core::state::{self, Activity, State};
@@ -29,6 +30,12 @@ pub struct Info {
     pub report: Report,
     /// Installed ANR version, if known.
     pub version: Option<String>,
+    /// Proton version to use instead, if the game's own one is known to crash with ANR.
+    pub other_proton: Option<String>,
+    /// Proton version that the game had before this app chose another; the inner `None` is Steam's own choice.
+    pub old_proton: Option<Option<String>>,
+    /// Launchers that do not load the installed ANR.
+    pub not_loaded: Vec<String>,
     /// Whether this app installed it.
     pub managed: bool,
     /// Recovery points, newest first.
@@ -68,6 +75,10 @@ pub enum Operation {
     Verify { game: String },
     /// Go back to a recovery point.
     Restore { game: String, id: Uuid, launch: LaunchSetup },
+    /// Start the game and watch it.
+    Play { game: String },
+    /// Choose the Proton version of a Steam game; `None` is Steam's own choice.
+    Proton { game: String, name: Option<String> },
     /// Download only.
     Fetch(Kind),
 }
@@ -80,6 +91,8 @@ impl Operation {
             Self::Remove { .. } => "Removal",
             Self::Verify { .. } => "Verification",
             Self::Restore { .. } => "Restoring",
+            Self::Play { .. } => "Start",
+            Self::Proton { .. } => "Choosing Proton",
             Self::Fetch(_) => "Download",
         }
     }
@@ -89,6 +102,8 @@ impl Operation {
             Self::Install { game, .. }
             | Self::Remove { game, .. }
             | Self::Verify { game }
+            | Self::Play { game }
+            | Self::Proton { game, .. }
             | Self::Restore { game, .. } => Some(game),
             Self::Fetch(_) => None,
         }
@@ -101,7 +116,7 @@ impl Operation {
             Self::Install { launch, .. } | Self::Remove { launch, .. } | Self::Restore { launch, .. } => {
                 *launch = LaunchSetup::ByHand;
             }
-            Self::Verify { .. } | Self::Fetch(_) => return None,
+            Self::Verify { .. } | Self::Play { .. } | Self::Proton { .. } | Self::Fetch(_) => return None,
         }
         Some(copy)
     }
@@ -141,6 +156,8 @@ pub enum Msg {
     AskInstall(String),
     /// Starts an operation.
     Run(Operation),
+    /// Closes Steam, then starts an operation.
+    CloseSteamAndRun(Operation),
     /// Asks GitHub for releases.
     CheckReleases,
     /// Opens the games page with a filter.
@@ -231,13 +248,24 @@ fn load(paths: &Paths, settings: &Settings, engine: Option<&Engine>, scan: bool)
     });
     let gpus = gpu::detect(paths);
     let describe = |game: &Game| {
-        let report = compat::report(game, &gpus);
+        let mut report = compat::report(game, &gpus);
         let dir = game.exe_dir().unwrap_or_default();
+        if engine.is_some_and(|e| e.damaged(&dir)) {
+            report.mark_damaged();
+        }
         let hash = match &report.detected {
             Some(Detected::Anr(anr)) => anr.provider_sha256.clone(),
             _ => None,
         };
+        let not_loaded = match (&report.detected, engine) {
+            (Some(Detected::Anr(anr)), Some(engine)) => engine.launch_problems(game, anr),
+            _ => vec![],
+        };
+        let steam = game.launchers.iter().find(|e| e.kind == LauncherKind::Steam);
         let info = Info {
+            not_loaded,
+            other_proton: compat::crashing_proton(game).and(engine).and_then(Engine::other_proton),
+            old_proton: steam.and_then(|e| state.protons.get(&e.app_id)).cloned(),
             version: hash.and_then(|h| state.version(&dir, Some(&h)).map(Into::into)),
             managed: state.installs.contains_key(&dir),
             points: engine.map(|e| e.recovery_points(game)).unwrap_or_default(),
@@ -286,7 +314,13 @@ impl App {
         }
     }
 
-    fn run(&mut self, operation: Operation, sender: &ComponentSender<Self>, window: &adw::ApplicationWindow) {
+    fn run(
+        &mut self,
+        operation: Operation,
+        close_steam: bool,
+        sender: &ComponentSender<Self>,
+        window: &adw::ApplicationWindow,
+    ) {
         let Some(engine) = self.engine.clone().filter(|_| self.busy.is_none()) else { return };
         let game = operation.game().and_then(|id| self.game(id)).cloned();
         let release = self.latest().cloned();
@@ -308,7 +342,14 @@ impl App {
                 // Fails only when the window is gone.
                 let _ = progress_out.send(Event::Progress(p));
             };
-            let result = perform(&engine, &operation, game.as_ref(), release.as_ref(), &progress).await;
+            let closed = match &game {
+                Some(game) if close_steam => engine.close_steam(game, &progress).await,
+                _ => Ok(()),
+            };
+            let result = match closed {
+                Ok(()) => perform(&engine, &operation, game.as_ref(), release.as_ref(), &progress).await,
+                Err(e) => Err(e),
+            };
             let _ = out.send(Event::Done(operation, title, result));
         });
     }
@@ -334,6 +375,8 @@ async fn perform(
             Ok(Outcome { summary: summary.into(), notes: problems })
         }
         Operation::Restore { id, launch, .. } => engine.restore(game.ok_or_else(missing)?, *id, *launch),
+        Operation::Play { .. } => engine.play(game.ok_or_else(missing)?, Watch::default(), progress).await,
+        Operation::Proton { name, .. } => engine.choose_proton(game.ok_or_else(missing)?, name.as_deref()),
         Operation::Fetch(kind) => {
             engine.fetch(release.ok_or_else(missing)?, *kind, progress).await?;
             Ok(Outcome { summary: "The package was downloaded and its checksum is correct".into(), notes: vec![] })
@@ -509,7 +552,9 @@ impl Component for App {
             },
             Msg::ForgetGame(path) => {
                 let mut settings = self.settings.clone();
-                settings.manual_games.retain(|g| g.path.canonicalize().unwrap_or_else(|_| g.path.clone()) != path);
+                settings
+                    .manual_games
+                    .retain(|g| anr_core::platform::canonicalize(&g.path).unwrap_or_else(|_| g.path.clone()) != path);
                 self.save(settings, &sender, window);
                 self.page = Page::Games;
                 self.reload(&sender, true);
@@ -529,25 +574,17 @@ impl Component for App {
                 let version = release.version();
                 if info.installed() {
                     let old = info.version.as_deref().unwrap_or("an unknown version");
-                    let body = format!(
-                        "From {old} to {version}. A recovery point is made first. \
-                         The Full package replaces OptiScaler.ini with its own; your copy stays in the recovery point."
-                    );
-                    let operation = Operation::Install { game: id, launch: LaunchSetup::Automatic, proxy: None };
-                    let accept = ("Update", adw::ResponseAppearance::Suggested);
-                    dialogs::confirm(
-                        window,
-                        &sender,
-                        &format!("Update ANR in {}?", game.name),
-                        &body,
-                        accept,
-                        operation,
-                    );
+                    let proxy = match &info.report.detected {
+                        Some(Detected::Anr(anr)) => anr.proxy.as_deref(),
+                        _ => None,
+                    };
+                    dialogs::update(window, &sender, game, self.has_update(info), (old, version), proxy);
                 } else if let Some(kind) = info.report.package {
                     dialogs::install(window, &sender, game, kind, version, &info.report.limitations);
                 }
             }
-            Msg::Run(operation) => self.run(operation, &sender, window),
+            Msg::Run(operation) => self.run(operation, false, &sender, window),
+            Msg::CloseSteamAndRun(operation) => self.run(operation, true, &sender, window),
             Msg::CheckReleases => {
                 self.release_error = None;
                 self.check_releases(&sender, true);
@@ -622,7 +659,8 @@ impl Component for App {
                     Ok(outcome) => dialogs::success(window, &title, outcome),
                     Err(e) => dialogs::failure(window, &sender, &operation, e),
                 }
-                self.reload(&sender, false);
+                // Which Proton version a game uses is read in the search.
+                self.reload(&sender, matches!(operation, Operation::Proton { .. }));
             }
         }
     }
