@@ -15,6 +15,8 @@ Two crates:
 | `exe`, `discovery` | executable ranking; merging, cache, manual games |
 | `releases`, `package` | GitHub, resumable downloads, checksums; safe extraction |
 | `optiscaler`, `gpu`, `compat` | detection and the compatibility report |
+| `platform` | everything that differs between Linux and Windows |
+| `bench` | measures a running game and compares results (Linux only) |
 | `process` | running games and launchers |
 | `installer` | runs the official scripts, verifies what they did |
 | `backup`, `state` | recovery points; installs, activity |
@@ -35,6 +37,9 @@ Two crates:
   first saves the current state.
 * **Launcher must be closed**, because Steam and Heroic overwrite their files. The user can instead choose to set the
   option by hand; the result then says so and does not claim it is configured.
+* **Windows needs no launch setting.** It loads a DLL from the game's folder by itself, so `DLL_OVERRIDES` is false there
+  and no launcher settings are touched. The official `install.ps1` is run with Windows' own PowerShell. Only Steam is
+  searched.
 * **Refuse rather than guess**: unknown OptiScaler layout, custom `OptiDllPath`, foreign `dxgi.dll`, scripts in launch
   options, ambiguous executable.
 
