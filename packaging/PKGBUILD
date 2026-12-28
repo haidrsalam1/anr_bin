@@ -1,0 +1,34 @@
+# Builds the package from this source tree: cd packaging && makepkg -f
+pkgname=anr_bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Install and manage Apex Neural Rendering frame generation for PC games"
+url="https://github.com/haidrsalam1/anr_bin"
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=('gtk4>=1:4.18' 'libadwaita>=1:1.7' 'sqlite' 'gcc-libs' 'glibc' 'sh')
+makedepends=('cargo')
+optdepends=('hwdata: names of AMD and Intel graphics cards')
+# The name of the package before it was renamed.
+conflicts=('anr-manager')
+replaces=('anr-manager')
+options=('!debug' '!lto')
+_id=io.github.anr_manager.AnrManager
+
+build() {
+    cd "$startdir/.."
+    cargo build --release --locked --target-dir "$srcdir/target"
+}
+
+check() {
+    cd "$startdir/.."
+    cargo test --release --locked --target-dir "$srcdir/target"
+}
+
+package() {
+    cd "$startdir"
+    install -Dm755 "$srcdir/target/release/anr_bin" "$pkgdir/usr/bin/anr_bin"
+    install -Dm644 "$_id.desktop" "$pkgdir/usr/share/applications/$_id.desktop"
+    install -Dm644 "$_id.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$_id.svg"
+    install -Dm644 ../README.md -t "$pkgdir/usr/share/doc/$pkgname"
+}

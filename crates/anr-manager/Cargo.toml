@@ -1,0 +1,23 @@
+[package]
+name = "anr-manager"
+description = "Install and manage Apex Neural Rendering frame generation for PC games"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "anr_bin"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anr-core = { path = "../anr-core" }
+relm4 = { version = "0.11", features = ["libadwaita", "gnome_48"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tracing = "0.1"
+chrono = "0.4"
+uuid = "1"

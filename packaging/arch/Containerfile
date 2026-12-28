@@ -1,0 +1,3 @@
+# Builds the pacman package on any distribution, without paths of the user's machine in it.
+FROM docker.io/library/archlinux:base-devel
+RUN pacman -Syu --noconfirm --needed cargo cmake gtk4 libadwaita sqlite && pacman -Scc --noconfirm

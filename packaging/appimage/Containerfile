@@ -1,0 +1,8 @@
+# The AppImage brings its own C library, so this does not have to be an old distribution. It must have
+# a recent GTK: 4.18 (Debian 13) crashes on Wayland compositors with version 6 of the dmabuf protocol.
+FROM docker.io/library/debian:forky
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cargo rustc gcc libc6-dev cmake rustfmt rust-clippy pkg-config ca-certificates libsqlite3-dev \
+    libgtk-4-dev libadwaita-1-dev librsvg2-common adwaita-icon-theme shared-mime-info squashfs-tools \
+    apt-utils dpkg-dev rpm createrepo-c \
+    && rm -rf /var/lib/apt/lists/*

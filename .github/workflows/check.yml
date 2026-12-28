@@ -1,0 +1,20 @@
+name: Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: podman build -t anr_bin-build -f packaging/appimage/Containerfile packaging/appimage
+      # As a normal user: root could write to read-only files, which the tests check.
+      - run: >
+          podman run --rm --userns=keep-id -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target
+          -v "$PWD:/src:ro" -w /src anr_bin-build
+          sh -c 'cargo fmt --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace'

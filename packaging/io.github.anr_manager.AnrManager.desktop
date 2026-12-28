@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=anr_bin
+GenericName=Frame generation manager
+Comment=Install and manage Apex Neural Rendering frame generation for your games
+Exec=anr_bin
+Icon=io.github.anr_manager.AnrManager
+Terminal=false
+Categories=Game;
+Keywords=ANR;frame generation;OptiScaler;DLSS;Proton;Steam;
+StartupNotify=true

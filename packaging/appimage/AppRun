@@ -1,0 +1,18 @@
+#!/bin/sh
+# Starts the app with the libraries inside the AppImage, including its own C library, so that the
+# version on the host does not matter. Nothing is put in LD_LIBRARY_PATH: programs the app starts
+# (the official ANR installers, the file manager) must get the libraries of the host.
+here=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+lib=$here/usr/lib
+
+# Drivers on the host may need a different C library, so the window is drawn without the GPU.
+export GSK_RENDERER=cairo GDK_DISABLE=gl,vulkan
+# Modules of the host are built for its own libraries and must not be loaded.
+export GIO_MODULE_DIR="$lib/gio-modules"
+export GIO_LAUNCH_DESKTOP="$lib/launch-desktop"
+export GDK_PIXBUF_MODULE_FILE="$lib/pixbuf-loaders.cache"
+# The app gives this value back to programs it starts.
+export ANR_MANAGER_HOST_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export XDG_DATA_DIRS="$here/usr/share:$ANR_MANAGER_HOST_DATA_DIRS"
+
+exec "$lib/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$lib" "$here/usr/bin/anr_bin" "$@"

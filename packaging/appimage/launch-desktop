@@ -1,0 +1,4 @@
+#!/bin/sh
+# Replaces GLib's gio-launch-desktop, which is at a fixed place that differs between distributions.
+export GIO_LAUNCHED_DESKTOP_FILE_PID=$$
+exec "$@"
