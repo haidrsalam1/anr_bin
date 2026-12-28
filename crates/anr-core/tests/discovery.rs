@@ -1,4 +1,5 @@
 //! Game discovery against mock launchers.
+#![cfg(unix)]
 mod common;
 use anr_core::discovery;
 use anr_core::model::{LauncherKind, ToolKind};

@@ -1,4 +1,5 @@
 //! The whole workflow on mock games: install, update, verify, remove, restore, and every failure in between.
+#![cfg(unix)]
 mod common;
 use anr_core::Error;
 use anr_core::engine::{Engine, InstallOptions, LaunchSetup, Outcome};
@@ -254,12 +255,83 @@ async fn running_programs_block_every_change() {
     let problems = bench.engine().verify(&bench.game()).unwrap();
     assert!(problems[0].contains("Steam does not load"), "{problems:?}");
 
+    // Taking the files away does, too. The setting that is left is only mentioned.
+    let launch = LaunchSetup::ByHand;
+    bench.engine().remove(&bench.game(), launch, &|_| ()).await.unwrap();
+    bench.assert_same(&before, "removed while Steam runs");
     bench.world.process(50, "idle", &["idle"]);
+    bench.install().await.unwrap();
+    let installed = bench.everything();
+    bench.world.process(50, "steam", &["steam"]);
+    // Nothing has to change in Steam for a reinstallation, but it does for a removal and for another name.
+    bench.install().await.unwrap();
+    bench.assert_same(&installed, "reinstalled while Steam runs");
+    let other = InstallOptions { proxy: Some("version.dll".into()), ..Default::default() };
+    assert!(matches!(bench.install_with(other).await.unwrap_err(), Error::LauncherRunning(_)));
+    assert!(matches!(bench.remove().await.unwrap_err(), Error::LauncherRunning(_)));
+    bench.assert_same(&installed, "refused while Steam runs");
+    let outcome = bench.engine().remove(&bench.game(), launch, &|_| ()).await.unwrap();
+    assert!(outcome.notes[0].ends_with(r#"Launch Options, remove: WINEDLLOVERRIDES="dxgi=n,b""#), "{outcome:?}");
+    assert!(outcome.notes[1].contains("no harm"), "{outcome:?}");
+    assert_eq!(bench.kind(), None);
+
+    // Steam is never closed under a running game.
+    bench.world.process(52, "reaper", &["reaper", "SteamLaunch", "AppId=30", "--", "game"]);
+    let error = bench.engine().close_steam(&bench.game(), &|_| ()).await.unwrap_err();
+    assert!(error.to_string().contains("a Steam game is running"), "{error}");
+    bench.world.process(52, "idle", &["idle"]);
+
+    bench.world.process(50, "idle", &["idle"]);
+    bench.engine().close_steam(&bench.game(), &|_| ()).await.unwrap();
+    bench.install().await.unwrap();
     bench.world.process(51, "Alpha.exe", &["Z:\\games\\Alpha\\alpha.exe", "-dx12"]);
     let installed = bench.everything();
     assert!(matches!(bench.install().await.unwrap_err(), Error::GameRunning(_)));
     assert!(matches!(bench.remove().await.unwrap_err(), Error::GameRunning(_)));
     bench.assert_same(&installed, "the game is running");
+}
+
+#[tokio::test]
+async fn another_name_replaces_the_first_one() {
+    let bench = Bench::new(Extra::default()).await;
+    let before = bench.everything();
+    bench.install().await.unwrap();
+    let first = bench.everything();
+    let other = || InstallOptions { proxy: Some("version.dll".into()), ..Default::default() };
+
+    // A name that a mod uses is refused.
+    write(&bench.dir.join("version.dll"), "mod");
+    assert!(bench.install_with(other()).await.unwrap_err().to_string().contains("another mod"));
+    fs::remove_file(bench.dir.join("version.dll")).unwrap();
+    bench.assert_same(&first, "after the refusal");
+
+    bench.install_with(other()).await.unwrap();
+    assert!(!bench.dir.join("dxgi.dll").exists());
+    assert!(bench.dir.join("version.dll").exists());
+    let config = read(&bench.world.local_config());
+    assert!(config.contains(r#""WINEDLLOVERRIDES=\"version=n,b\" A=1 mangohud %command% -vulkan""#), "{config}");
+    assert_eq!(bench.engine().verify(&bench.game()).unwrap(), Vec::<String>::new());
+    // An ordinary update keeps the new name.
+    bench.install().await.unwrap();
+    assert!(bench.dir.join("version.dll").exists() && !bench.dir.join("dxgi.dll").exists());
+
+    bench.remove().await.unwrap();
+    bench.assert_same(&before, "the original state");
+    bench.no_open_transaction();
+}
+
+#[tokio::test]
+async fn a_failed_change_of_the_name_is_undone() {
+    let mut bench = Bench::new(Extra::default()).await;
+    bench.install().await.unwrap();
+    let before = bench.everything();
+    bench.release = publish(&bench.server, "V.B2", Extra { install: "exit 3", uninstall: "" });
+    let other = InstallOptions { proxy: Some("version.dll".into()), ..Default::default() };
+    let error = bench.install_with(other).await.unwrap_err();
+    assert!(matches!(error, Error::Installer { .. }), "{error}");
+    bench.assert_same(&before, "after the failed change");
+    assert_eq!(bench.engine().verify(&bench.game()).unwrap(), Vec::<String>::new());
+    bench.no_open_transaction();
 }
 
 #[tokio::test]
@@ -442,4 +514,83 @@ async fn difficult_folder_names() {
         let result = engine.install(&game, &release, &InstallOptions::default(), &|_| ()).await;
         assert!(matches!(result, Err(Error::Refused(_))));
     }
+}
+
+#[tokio::test]
+async fn a_lost_launch_setting_is_noticed_and_set_again() {
+    let bench = Bench::new(Extra::default()).await;
+    bench.install().await.unwrap();
+    let problems = || {
+        let Detected::Anr(install) = optiscaler::detect(&bench.dir).unwrap() else { panic!("not installed") };
+        bench.engine().launch_problems(&bench.game(), &install)
+    };
+    assert_eq!(problems(), Vec::<String>::new());
+    bench.world.steam(&[], &[("20", "")]);
+    assert!(matches!(&problems()[..], [p] if p.contains("does not load dxgi.dll")), "{:?}", problems());
+    bench.install().await.unwrap();
+    assert_eq!(problems(), Vec::<String>::new());
+}
+
+/// What GOverlay's `bgmod` leaves: it deletes the folder and the settings, but not the DLL.
+fn clean_like_bgmod(dir: &Path) {
+    fs::remove_dir_all(dir.join("OptiScaler")).unwrap();
+    fs::remove_file(dir.join("OptiScaler.ini")).unwrap();
+}
+
+#[tokio::test]
+async fn an_installation_damaged_by_another_program_is_repaired() {
+    let bench = Bench::new(Extra::default()).await;
+    write(&bench.dir.join("winmm.dll"), "of another mod");
+    let clean = bench.everything();
+    let options = InstallOptions { proxy: Some("version.dll".into()), ..Default::default() };
+    bench.install_with(options).await.unwrap();
+    let whole = bench.everything();
+    assert!(!bench.engine().damaged(&bench.dir));
+    let original = bench.state().installs[&bench.dir].original;
+
+    clean_like_bgmod(&bench.dir);
+    assert!(bench.engine().damaged(&bench.dir));
+    let outcome = bench.install().await.unwrap();
+    assert!(outcome.notes.iter().any(|n| n.contains("repaired")), "{outcome:?}");
+    bench.assert_same(&whole, "repaired under the same name");
+    assert_eq!(bench.state().installs[&bench.dir].original, original, "the way back is kept");
+
+    bench.remove().await.unwrap();
+    bench.assert_same(&clean, "removed after a repair");
+}
+
+#[tokio::test]
+async fn a_failed_repair_leaves_the_remains_as_they_were() {
+    let bench = Bench::new(Extra::default()).await;
+    bench.install().await.unwrap();
+    clean_like_bgmod(&bench.dir);
+    let before = bench.everything();
+    let bad = publish(&bench.server, "V.B2", Extra { install: "echo broken; exit 1", ..Default::default() });
+    let result = bench.engine().install(&bench.game(), &bad, &InstallOptions::default(), &|_| ()).await;
+    assert!(result.is_err());
+    bench.assert_same(&before, "failed repair");
+    assert!(bench.engine().damaged(&bench.dir), "still known as damaged");
+}
+
+#[tokio::test]
+async fn a_changed_dll_is_not_taken_for_remains_of_anr() {
+    let bench = Bench::new(Extra::default()).await;
+    bench.install().await.unwrap();
+    clean_like_bgmod(&bench.dir);
+    write(&bench.dir.join("dxgi.dll"), format!("{OPTISCALER} of the user"));
+    assert!(!bench.engine().damaged(&bench.dir));
+    assert!(matches!(bench.install().await, Err(Error::Refused(_))));
+}
+
+#[tokio::test]
+async fn a_starter_that_deletes_anr_is_reported() {
+    let bench = Bench::new(Extra::default()).await;
+    bench.install().await.unwrap();
+    let Detected::Anr(install) = optiscaler::detect(&bench.dir).unwrap() else { panic!("not installed") };
+    bench.world.steam(&[], &[("20", "\"/home/u/goverlay/bgmod/bgmod\" %command%")]);
+    let problems = bench.engine().launch_problems(&bench.game(), &install);
+    assert!(matches!(&problems[..], [p] if p.contains("GOverlay")), "{problems:?}");
+    let before = bench.everything();
+    assert!(matches!(bench.install().await, Err(Error::ConfigUnsupported(_))));
+    bench.assert_same(&before, "refused before any change");
 }

@@ -1,4 +1,5 @@
 //! Release listing and downloads against a local server.
+#![cfg(unix)]
 mod common;
 use anr_core::Error;
 use anr_core::fsutil::sha256_bytes;
@@ -99,5 +100,13 @@ async fn release_list_is_cached() {
     }
     assert_eq!(server.requests("api").len(), 1);
     server.client().releases(&cache, true).await.unwrap();
+
+    // An old list is used if the server does not answer properly, but not when a new one is asked for.
+    let mut old: serde_json::Value = serde_json::from_str(&common::read(&cache)).unwrap();
+    old["fetched"] = "2020-01-01T00:00:00Z".into();
+    common::write(&cache, old.to_string());
+    let broken = Server::start().await;
+    assert_eq!(broken.client().releases(&cache, false).await.unwrap()[0].version(), "V.B1");
+    assert!(broken.client().releases(&cache, true).await.is_err());
     assert_eq!(server.requests("api").len(), 2);
 }

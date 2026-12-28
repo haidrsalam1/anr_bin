@@ -1,4 +1,5 @@
 //! Changing launch settings: existing ones survive, and removal restores them.
+#![cfg(unix)]
 mod common;
 use anr_core::launchers::{self, ConfigChange};
 use anr_core::model::{Game, LauncherKind};
@@ -161,4 +162,17 @@ fn running_launcher_is_recognised() {
     let running = |kind| anr_core::process::is_running(&processes, world.adapter(kind).process_names());
     assert!(running(LauncherKind::Steam) && running(LauncherKind::Lutris));
     assert!(!running(LauncherKind::Heroic) && !running(LauncherKind::Bottles));
+}
+
+#[test]
+fn steam_is_closed_with_its_own_command() {
+    use anr_core::launchers::steam::quit_command;
+    let world = World::new();
+    world.steam(&[], &[("20", "")]);
+    world.steam_game("20", "Alpha");
+    let mut game = world.game("Alpha");
+    assert_eq!(quit_command(&game), ["steam", "-shutdown"]);
+    let flatpak = "/home/u/.var/app/com.valvesoftware.Steam/data/Steam/userdata/1/config/localconfig.vdf";
+    game.launchers[0].config_file = Some(flatpak.into());
+    assert_eq!(quit_command(&game), ["flatpak", "run", "com.valvesoftware.Steam", "-shutdown"]);
 }
