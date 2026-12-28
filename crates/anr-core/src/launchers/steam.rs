@@ -1,10 +1,11 @@
 //! Steam: libraries, app manifests, compatibility tools and launch options.
-use super::{Found, FoundGame, LauncherAdapter, existing_dirs, subdirs};
+use super::{ConfigChange, Found, FoundGame, LauncherAdapter, existing_dirs, subdirs};
 use crate::error::{Error, Result};
 use crate::fsutil;
-use crate::model::{CompatTool, LauncherEntry, LauncherKind, ToolKind};
+use crate::model::{CompatTool, Game, LauncherEntry, LauncherKind, ToolKind};
 use crate::overrides;
 use crate::paths::Paths;
+use crate::platform::{DLL_OVERRIDES, same_path};
 use crate::vdf::{self, Block};
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,72 @@ const ID64_BASE: u64 = 76_561_197_960_265_728;
 /// `StateFlags` bit of a fully installed app.
 const INSTALLED: u64 = 4;
 const APPS: [&str; 5] = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"];
+
+const TOOLS: [&str; 5] = ["InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping"];
+
+fn is_flatpak(game: &Game) -> bool {
+    let flatpak = |e: &LauncherEntry| {
+        let mut parts = e.config_file.iter().flat_map(|f| f.components());
+        e.kind == LauncherKind::Steam && parts.any(|c| c.as_os_str() == "com.valvesoftware.Steam")
+    };
+    game.launchers.iter().any(flatpak)
+}
+
+/// The command that asks the Steam that `game` belongs to to close, as documented by Valve.
+pub fn quit_command(game: &Game) -> &'static [&'static str] {
+    if is_flatpak(game) { &["flatpak", "run", "com.valvesoftware.Steam", "-shutdown"] } else { &["steam", "-shutdown"] }
+}
+
+/// The command that starts a game, also if Steam is closed.
+pub fn play_command(game: &Game, app_id: &str) -> Result<Vec<String>> {
+    if app_id.is_empty() || !app_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Refused(format!("{app_id:?} is not a Steam app id")));
+    }
+    if cfg!(windows) {
+        // Steam registers this address; Windows starts it if it is closed.
+        let address = format!("steam://rungameid/{app_id}");
+        return Ok(vec!["rundll32.exe".into(), "url.dll,FileProtocolHandler".into(), address]);
+    }
+    let steam: &[&str] = if is_flatpak(game) { &["flatpak", "run", "com.valvesoftware.Steam"] } else { &["steam"] };
+    Ok(steam.iter().copied().chain(["-applaunch", app_id]).map(Into::into).collect())
+}
+
+/// Steam's name for a tool, as it stands in its settings.
+pub fn config_name(tool: &CompatTool) -> String {
+    let own = tool.path.as_ref().and_then(|p| p.parent()).is_some_and(|dir| dir.ends_with("steamapps/common"));
+    if own { internal_name(&tool.name) } else { tool.name.clone() }
+}
+
+/// The change that makes Steam run one game with the tool `name`, or with its own choice for `None`. Also returns the
+/// tool that is set now.
+pub fn plan_tool(entry: &LauncherEntry, name: Option<&str>) -> Result<(ConfigChange, Option<String>)> {
+    // From `userdata/<account>/config/localconfig.vdf`.
+    let root = entry.config_file.as_ref().and_then(|f| f.ancestors().nth(4));
+    let root = root.ok_or_else(|| Error::ConfigUnsupported("Steam's folder is not known".into()))?;
+    let file = root.join("config/config.vdf");
+    let before = fsutil::read_text(&file)?;
+    let doc = vdf::parse(&before).map_err(|e| Error::format(&file, e))?;
+    if doc.block(&TOOLS[..4]).is_none() {
+        return Err(Error::format(&file, "it does not look like Steam's settings"));
+    }
+    let current = |doc: &Block| {
+        let name = doc.block(&TOOLS).and_then(|map| map.text(&[&entry.app_id, "name"]));
+        name.filter(|n| !n.is_empty()).map(str::to_owned)
+    };
+    let old = current(&doc);
+    // Steam itself writes these three; an empty name is its way to say "no choice".
+    let mut after = before.clone();
+    let priority = if name.is_some() { "250" } else { "0" };
+    for (key, value) in [("name", name.unwrap_or("")), ("config", ""), ("priority", priority)] {
+        let path = [&TOOLS[..], &[&entry.app_id, key]].concat();
+        after = vdf::edit(&after, &path, Some(value)).map_err(|e| Error::format(&file, e))?;
+    }
+    let result = vdf::parse(&after).map_err(|e| Error::format(&file, e))?;
+    if current(&result).as_deref() != name {
+        return Err(Error::Verification("Steam's settings would not hold the Proton version".into()));
+    }
+    Ok((ConfigChange { file, before: Some(before), after }, old))
+}
 
 /// The Steam adapter.
 pub struct Steam {
@@ -99,8 +166,16 @@ impl Steam {
         Some(CompatTool {
             name: format!("Proton {} (chosen by Steam)", version.trim()),
             kind: ToolKind::Proton,
-            path: None,
+            path: Self::last_used(&data),
         })
+    }
+
+    /// Folder of the Proton version that last set up a prefix. Proton lists files of its own in `config_info`.
+    fn last_used(data: &Path) -> Option<PathBuf> {
+        let info = std::fs::read_to_string(data.join("config_info")).ok()?;
+        info.lines()
+            .filter(|line| line.starts_with('/'))
+            .find_map(|line| Path::new(line).ancestors().find(|dir| dir.join("proton").is_file()).map(Into::into))
     }
 
     fn cover(root: &Path, app_id: &str) -> Option<PathBuf> {
@@ -120,7 +195,7 @@ impl Steam {
         let text = |key| doc.text(&["AppState", key]).ok_or_else(|| Error::format(manifest, format!("no {key}")));
         let (app_id, name, folder) = (text("appid")?, text("name")?, text("installdir")?);
         let flags: u64 = text("StateFlags")?.parse().map_err(|e| Error::format(manifest, e))?;
-        if flags & INSTALLED == 0 || folder.contains('/') || folder == ".." {
+        if flags & INSTALLED == 0 || folder.contains(['/', '\\', ':']) || folder == ".." {
             return Ok(None);
         }
         let install_dir = library.join("steamapps/common").join(folder);
@@ -132,7 +207,8 @@ impl Steam {
             return Ok(None);
         }
         let prefix = library.join("steamapps/compatdata").join(app_id).join("pfx");
-        let config = Self::local_config(root);
+        // On Windows nothing has to be changed in Steam's settings.
+        let config = if DLL_OVERRIDES { Self::local_config(root) } else { Ok(root.join("config/config.vdf")) };
         Ok(Some(FoundGame {
             name: name.into(),
             install_dir,
@@ -180,7 +256,11 @@ impl LauncherAdapter for Steam {
     }
 
     fn detect(&self) -> Vec<PathBuf> {
+        #[cfg(windows)]
+        let standard = crate::platform::steam_dirs();
+        #[cfg(not(windows))]
         let home = &self.paths.home;
+        #[cfg(not(windows))]
         let standard = [
             self.paths.data_home.join("Steam"),
             home.join(".steam/steam"),
@@ -202,10 +282,10 @@ impl LauncherAdapter for Steam {
             found.warn(format!("{} is not a Steam folder or is not accessible", dir.display()));
         }
         let tools = self.tools();
-        let mut seen = vec![];
+        let mut seen: Vec<PathBuf> = vec![];
         for root in self.detect() {
             for library in Self::libraries(&root, &mut found) {
-                if seen.contains(&library) {
+                if seen.iter().any(|s| same_path(s, &library)) {
                     continue;
                 }
                 let apps = library.join("steamapps");

@@ -1,6 +1,9 @@
 //! One adapter per launcher behind a common interface.
+#[cfg(not(windows))]
 pub mod bottles;
+#[cfg(not(windows))]
 pub mod heroic;
+#[cfg(not(windows))]
 pub mod lutris;
 pub mod steam;
 
@@ -9,6 +12,7 @@ use crate::fsutil;
 use crate::model::{CompatTool, LauncherEntry, LauncherKind};
 use crate::overrides;
 use crate::paths::Paths;
+use crate::platform::{canonicalize, same_path};
 use crate::settings::Settings;
 use std::path::{Path, PathBuf};
 
@@ -67,12 +71,15 @@ pub trait LauncherAdapter: Send + Sync {
     fn without_override(&self, file: &Path, text: &str, app_id: &str, dll: &str) -> Result<String>;
 }
 
-/// All adapters.
+/// All adapters. On Windows only Steam; other games can be added by hand.
 pub fn adapters(paths: &Paths, settings: &Settings) -> Vec<Box<dyn LauncherAdapter>> {
     vec![
         Box::new(steam::Steam::new(paths.clone(), settings.extra_steam_dirs.clone())),
+        #[cfg(not(windows))]
         Box::new(lutris::Lutris::new(paths.clone())),
+        #[cfg(not(windows))]
         Box::new(heroic::Heroic::new(paths.clone())),
+        #[cfg(not(windows))]
         Box::new(bottles::Bottles::new(paths.clone())),
     ]
 }
@@ -162,9 +169,9 @@ pub fn revert(change: &ConfigChange) -> Result<bool> {
 
 /// Directories among `candidates` that exist, resolved and without repeats.
 fn existing_dirs(candidates: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut dirs = vec![];
-    for dir in candidates.into_iter().filter_map(|c| c.canonicalize().ok()).filter(|d| d.is_dir()) {
-        if !dirs.contains(&dir) {
+    let mut dirs: Vec<PathBuf> = vec![];
+    for dir in candidates.into_iter().filter_map(|c| canonicalize(&c).ok()).filter(|d| d.is_dir()) {
+        if !dirs.iter().any(|d| same_path(d, &dir)) {
             dirs.push(dir);
         }
     }
@@ -180,6 +187,7 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A tool for each subdirectory of `dir`.
+#[cfg(not(windows))]
 fn tools_in(dir: &Path, only: Option<crate::model::ToolKind>) -> Vec<CompatTool> {
     subdirs(dir)
         .into_iter()
