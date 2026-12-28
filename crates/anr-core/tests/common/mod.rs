@@ -45,7 +45,7 @@ pub fn exe(path: &Path, dlls: &[&str]) {
 impl World {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = anr_core::platform::canonicalize(dir.path()).unwrap();
         Self { _dir: Some(dir), ..Self::at(root) }
     }
 
@@ -139,6 +139,7 @@ impl World {
 
     // Lutris
 
+    #[cfg(unix)]
     pub fn lutris(&self, games: &[(&str, &str, &str)]) {
         let data = self.paths.data_home.join("lutris");
         fs::create_dir_all(data.join("games")).unwrap();
