@@ -131,16 +131,23 @@ impl ReleaseClient {
         Ok(Self { client, api: api.into(), downloads: downloads.into() })
     }
 
-    /// Published releases. Uses `cache` if it is recent, unless `refresh` is set.
+    /// Published releases. Uses `cache` if it is recent, or if GitHub cannot be asked, unless `refresh` is set.
     pub async fn releases(&self, cache: &Path, refresh: bool) -> Result<Vec<Release>> {
         let stored: Option<Cache> =
             std::fs::read_to_string(cache).ok().and_then(|text| serde_json::from_str(&text).ok());
-        if let Some(stored) = stored.filter(|c| {
-            let age = chrono::Utc::now() - c.fetched;
-            !refresh && age >= chrono::TimeDelta::zero() && age < CACHE_TIME
-        }) {
+        let Some(stored) = stored.filter(|_| !refresh) else { return self.fetch_list(cache).await };
+        let age = chrono::Utc::now() - stored.fetched;
+        if age >= chrono::TimeDelta::zero() && age < CACHE_TIME {
             return Ok(stored.releases);
         }
+        // An older list is enough to reinstall. What it names is still verified when it is downloaded.
+        self.fetch_list(cache).await.or_else(|e| {
+            tracing::warn!("using the stored list of releases: {e}");
+            Ok(stored.releases)
+        })
+    }
+
+    async fn fetch_list(&self, cache: &Path) -> Result<Vec<Release>> {
         let response = self
             .client
             .get(format!("{}?per_page=30", self.api))

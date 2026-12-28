@@ -39,6 +39,8 @@ pub struct State {
     pub versions: BTreeMap<String, String>,
     /// Verified packages: file name and SHA-256, so that they can be used offline.
     pub packages: BTreeMap<String, String>,
+    /// Proton version that Steam games had before this app chose another, by app id. `None`: chosen by Steam.
+    pub protons: BTreeMap<String, Option<String>>,
 }
 
 fn file(paths: &Paths) -> PathBuf {

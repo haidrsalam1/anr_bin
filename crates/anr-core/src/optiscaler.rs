@@ -149,6 +149,11 @@ pub fn detect(dir: &Path) -> Result<Detected> {
     })
 }
 
+/// Name under which OptiScaler is loaded from `dir`.
+pub fn active(dir: &Path) -> Option<&'static str> {
+    PROXIES.into_iter().find(|p| is_optiscaler(&dir.join(p)).unwrap_or(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

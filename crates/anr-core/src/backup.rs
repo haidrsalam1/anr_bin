@@ -3,10 +3,10 @@ use crate::error::{Error, IoContext, Result};
 use crate::fsutil;
 use crate::model::LauncherKind;
 use crate::package::PROVIDER_DIR;
+use crate::platform::{self, symlink};
 use crate::state::InstallRecord;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, Permissions};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -91,7 +91,7 @@ pub struct Backups {
 }
 
 fn chmod(path: &Path, mode: u32) -> Result<()> {
-    fs::set_permissions(path, Permissions::from_mode(mode)).ctx("cannot set permissions of", path)
+    platform::set_mode(path, mode).ctx("cannot set permissions of", path)
 }
 
 /// Existing entries in the scope, parents first, with paths relative to `dir`.
@@ -146,7 +146,7 @@ impl Backups {
         for (index, relative) in entries(&dir)?.into_iter().enumerate() {
             let path = dir.join(&relative);
             let meta = path.symlink_metadata().ctx("cannot read", &path)?;
-            let mode = meta.permissions().mode() & 0o7777;
+            let mode = platform::mode(&meta);
             let node = if meta.is_symlink() {
                 Node::Link { target: fs::read_link(&path).ctx("cannot read", &path)? }
             } else if meta.is_dir() {
@@ -285,6 +285,10 @@ fn restore_node(path: &Path, node: &Node, store: &Path) -> Result<()> {
                 let source = store.join(stored);
                 let mut file = fs::File::open(&source).ctx("cannot open", &source)?;
                 std::io::copy(&mut file, &mut temp).ctx("cannot restore", path)?;
+                if cfg!(windows) && path.is_file() {
+                    // Windows does not replace a read-only file.
+                    chmod(path, 0o600)?;
+                }
                 temp.persist(path).map_err(|e| e.error).ctx("cannot restore", path)?;
                 tracing::info!(target: "fs", path = %path.display(), "restored file");
             }
@@ -293,9 +297,10 @@ fn restore_node(path: &Path, node: &Node, store: &Path) -> Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     struct Setup {
         _root: tempfile::TempDir,

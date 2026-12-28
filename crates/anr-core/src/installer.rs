@@ -4,6 +4,7 @@ use crate::fsutil;
 use crate::optiscaler::{self, AnrInstall, Detected, INI, PROXIES};
 use crate::overrides;
 use crate::package::{Kind, PROVIDER_DIR, PROVIDER_INI, Package};
+use crate::platform;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,25 +16,26 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 /// An official script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Script {
-    /// `install.sh`.
+    /// `install.sh` or `install.ps1`.
     Install,
-    /// `uninstall.sh`.
+    /// `uninstall.sh` or `uninstall.ps1`.
     Uninstall,
 }
 
 impl Script {
     fn name(self) -> &'static str {
-        match self {
-            Self::Install => "install.sh",
-            Self::Uninstall => "uninstall.sh",
-        }
+        platform::script(self == Self::Install)
     }
 }
 
-/// Refuses folders the scripts cannot handle: they write the path into JSON without escaping it.
+/// Characters in a folder name that the scripts cannot handle. `install.sh` writes the path into JSON without escaping
+/// it; `install.ps1` takes brackets for a pattern and removes quotes.
+const REFUSED: &[char] = if cfg!(windows) { &['"', '[', ']', '*', '?', '`'] } else { &['"', '\\', '|'] };
+
+/// Refuses folders the scripts cannot handle.
 pub fn check_path(dir: &Path) -> Result<()> {
     let text = dir.to_str().ok_or_else(|| Error::Refused("the game's folder name is not valid text".into()))?;
-    if !dir.is_absolute() || text.contains(['"', '\\', '|']) || text.contains(char::is_control) {
+    if !dir.is_absolute() || text.contains(REFUSED) || text.contains(char::is_control) {
         return Err(Error::Refused(format!("ANR's installer cannot handle this folder name: {text}")));
     }
     if !dir.is_dir() {
@@ -49,17 +51,8 @@ pub async fn run(package: &Package, script: Script, dir: &Path, proxy: Option<&s
         return Err(Error::Refused("unknown DLL name".into()));
     }
     let name = script.name();
-    let mut command = tokio::process::Command::new("sh");
-    command
-        .arg(package.root().join(name))
-        .arg(dir)
-        .args(proxy)
-        .current_dir(package.root())
-        .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    let mut command = platform::script_command(&package.root().join(name));
+    command.arg(dir).args(proxy).current_dir(package.root()).stdin(Stdio::null()).kill_on_drop(true);
     tracing::info!(script = name, dir = %dir.display(), proxy, version = package.version, "running official script");
     let failed = |status: String, output: String| Error::Installer { script: name, status, output };
     let result = tokio::time::timeout(TIMEOUT, command.output())
@@ -76,9 +69,16 @@ pub async fn run(package: &Package, script: Script, dir: &Path, proxy: Option<&s
     Ok(out)
 }
 
-/// DLL (without extension) in the launch option the installer printed.
+/// DLL (without extension) that the installer says OptiScaler loads as. On Linux it is in the launch option.
 pub fn printed_dll(output: &str) -> Option<&'static str> {
-    PROXIES.iter().map(|p| p.trim_end_matches(".dll")).find(|dll| output.contains(&overrides::launch_line(dll)))
+    let printed = |dll: &&str| {
+        if cfg!(windows) {
+            output.contains(&format!("OptiScaler as {dll}.dll"))
+        } else {
+            output.contains(&overrides::launch_line(dll))
+        }
+    };
+    PROXIES.iter().map(|p| p.trim_end_matches(".dll")).find(printed)
 }
 
 /// Compares the folder with the package and returns the installation and its files with their SHA-256.

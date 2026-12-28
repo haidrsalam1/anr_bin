@@ -5,6 +5,7 @@ use crate::fsutil;
 use crate::launchers::{Found, FoundGame, LauncherAdapter};
 use crate::model::{Game, LauncherEntry, LauncherKind};
 use crate::paths::Paths;
+use crate::platform::{DLL_OVERRIDES, canonicalize, same_path};
 use crate::settings::{ManualGame, Settings};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -45,22 +46,23 @@ fn manual_game(game: &ManualGame) -> FoundGame {
             config_file: None,
             prefix: None,
             tool: None,
-            limitation: Some("this game was added by hand; set the launch option in your launcher".into()),
+            limitation: DLL_OVERRIDES
+                .then(|| "this game was added by hand; set the launch option in your launcher".into()),
         },
     }
 }
 
 fn add(games: &mut Vec<Game>, found: FoundGame, settings: &Settings) {
-    let install_dir = found.install_dir.canonicalize().unwrap_or(found.install_dir);
+    let install_dir = canonicalize(&found.install_dir).unwrap_or(found.install_dir);
     let id = format!("{}:{}", found.entry.kind, found.entry.app_id).to_lowercase();
     let ranking = exe::rank(&install_dir, &found.name, found.executable.as_deref());
     let chosen = settings.executables.get(&id).filter(|e| e.is_file()).cloned();
-    let executable = chosen.or(ranking.selected).map(|e| e.canonicalize().unwrap_or(e));
+    let executable = chosen.or(ranking.selected).map(|e| canonicalize(&e).unwrap_or(e));
     let folder = executable.as_ref().and_then(|e| e.parent());
     // The same files known to several launchers are one game.
     let same = games.iter_mut().find(|g| match (g.exe_dir(), folder) {
-        (Some(a), Some(b)) => a == b,
-        _ => g.install_dir == install_dir,
+        (Some(a), Some(b)) => same_path(&a, b),
+        _ => same_path(&g.install_dir, &install_dir),
     });
     match same {
         Some(game) => {
@@ -85,7 +87,7 @@ fn add(games: &mut Vec<Game>, found: FoundGame, settings: &Settings) {
 
 /// Checks a folder to be added by hand.
 pub fn check_manual(path: PathBuf) -> Result<ManualGame> {
-    let path = path.canonicalize().map_err(|_| Error::Refused(format!("{} does not exist", path.display())))?;
+    let path = canonicalize(&path).map_err(|_| Error::Refused(format!("{} does not exist", path.display())))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if name.is_empty() || exe::rank(&path, &name, None).candidates.is_empty() {
         return Err(Error::Refused(format!("no Windows game was found in {}", path.display())));

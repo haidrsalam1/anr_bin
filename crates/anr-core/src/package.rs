@@ -1,6 +1,7 @@
 //! ANR packages: safe extraction and validation.
 use crate::error::{Error, IoContext, Result};
 use crate::fsutil;
+use crate::platform;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -83,7 +84,7 @@ impl Package {
         if manifest.kind != expected {
             return Err(Error::Package(format!("this is the {} package, not {expected}", manifest.kind)));
         }
-        for script in ["install.sh", "uninstall.sh"] {
+        for script in [platform::script(true), platform::script(false)] {
             if !dir.path().join(script).is_file() {
                 return Err(Error::Package(format!("{script} is missing")));
             }
@@ -187,8 +188,12 @@ mod tests {
         let dll = format!("{PROVIDER_DIR}/{PROVIDER_DLL}");
         let manifest =
             format!(r#"{{"version": "V.B1", "kind": "addon", "signing": {{"files": {{"{dll}": "{hash}"}}}}}}"#);
-        let mut files =
-            vec![("nr_fg_package.json", manifest.as_str()), ("install.sh", ""), ("uninstall.sh", ""), (&dll, "dll")];
+        let mut files = vec![
+            ("nr_fg_package.json", manifest.as_str()),
+            (platform::script(true), ""),
+            (platform::script(false), ""),
+            (&dll, "dll"),
+        ];
         assert_eq!(open(&files, Kind::Addon).unwrap().provider_sha256, hash);
         assert!(open(&files, Kind::Full).is_err());
         files[3].1 = "changed";

@@ -2,9 +2,10 @@
 use crate::error::Result;
 use crate::fsutil;
 use crate::gpu::{Gpu, Support};
-use crate::model::{Game, LauncherKind, ToolKind};
+use crate::model::{CompatTool, Game, LauncherKind, ToolKind};
 use crate::optiscaler::{self, Detected};
 use crate::package::Kind;
+use crate::platform::DLL_OVERRIDES;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -125,7 +126,28 @@ pub fn anr_elsewhere(game: &Game) -> Option<PathBuf> {
     dirs.into_iter().find(|d| Some(d) != chosen.as_ref() && matches!(optiscaler::detect(d), Ok(Detected::Anr(_))))
 }
 
+impl Report {
+    /// Says that a part of ANR was deleted and that installing repairs it, see [`crate::engine::Engine::damaged`].
+    pub fn mark_damaged(&mut self) {
+        self.state = State::Partial;
+        self.package = Some(Kind::Full);
+        self.optiscaler = Check::new(State::Partial, "A part of ANR was deleted by another program");
+        self.ready = Check::new(
+            State::Compatible,
+            if DLL_OVERRIDES {
+                "ANR is damaged: another program deleted a part of it, so it does not work. Install repairs it. \
+                 GOverlay's bgmod does this if the game is started through it"
+            } else {
+                "ANR is damaged: another program deleted a part of it, so it does not work. Install repairs it"
+            },
+        );
+    }
+}
+
 fn launcher(game: &Game) -> Check {
+    if !DLL_OVERRIDES {
+        return Check::new(State::Compatible, format!("{}. No launch setting is needed", game.launcher_names()));
+    }
     let limits: Vec<_> = game.launchers.iter().filter_map(|l| l.limitation.clone()).collect();
     if !limits.is_empty() {
         return Check::new(State::Partial, format!("{}: {}", game.launcher_names(), limits.join("; ")));
@@ -137,11 +159,43 @@ fn launcher(game: &Game) -> Check {
     Check::new(State::Partial, text)
 }
 
+/// Proton builds in which the OptiScaler of ANR is known to crash, as named in their `version` file.
+///
+/// Found with Dying Light 2 and ANR FG V.B20 as version.dll: in every run of this build, code of `nvapi64.dll` ran after
+/// OptiScaler had freed the library. The same files started with Proton Hotfix and GE-Proton 11-12, 11-18 and 11-19.
+const CRASHING_BUILDS: [&str; 1] = ["experimental-11.0-20261221"];
+
+/// The known crashing build that a game uses, if any.
+pub fn crashing_proton(game: &Game) -> Option<&'static str> {
+    game.launchers.iter().filter_map(|l| l.tool.as_ref()).find_map(crashing_build)
+}
+
+/// An installed version in which ANR was seen to start, for games on a crashing build.
+pub fn replacement(tools: &[CompatTool]) -> Option<&CompatTool> {
+    let find = |wanted: fn(&str) -> bool| tools.iter().find(|t| wanted(&t.name) && crashing_build(t).is_none());
+    find(|name| name == "Proton Hotfix").or_else(|| find(|name| name.starts_with("GE-Proton11-")))
+}
+
+/// The known crashing build that a tool is, read from its files because Steam updates Proton in place.
+fn crashing_build(tool: &CompatTool) -> Option<&'static str> {
+    let path = tool.path.as_ref()?;
+    let version = [Some(path.as_path()), path.parent()]
+        .into_iter()
+        .flatten()
+        .find_map(|dir| std::fs::read_to_string(dir.join("version")).ok())?;
+    CRASHING_BUILDS.into_iter().find(|build| version.contains(build))
+}
+
 fn tool(game: &Game) -> Check {
+    if !DLL_OVERRIDES {
+        return Check::new(State::Compatible, "Windows runs the game itself");
+    }
     let tools: Vec<_> = game.launchers.iter().filter_map(|l| l.tool.as_ref()).collect();
     let names = tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ");
     if tools.is_empty() {
         Check::new(State::Unknown, "No Wine or Proton version is recorded for this game")
+    } else if let Some(build) = tools.iter().find_map(|t| crashing_build(t)) {
+        Check::new(State::Partial, format!("{names}. ANR can crash a game at the start with this build ({build})"))
     } else if tools.iter().all(|t| t.kind == ToolKind::Proton) {
         Check::new(State::Compatible, names)
     } else {
@@ -164,6 +218,13 @@ pub fn report(game: &Game, gpus: &[Gpu]) -> Report {
     };
     let (launcher, tool) = (launcher(game), tool(game));
     let mut limitations = vec![];
+    if let Some(build) = crashing_proton(game) {
+        limitations.push(format!(
+            "This game uses Proton build {build}. With ANR, Dying Light 2 crashed at the start in this build, but not in \
+             Proton Hotfix or GE-Proton. If this game does not start, choose one of those in the game's compatibility \
+             settings, then search for games again"
+        ));
+    }
     let files = scan(&game.install_dir);
     if let Some(name) = files.anti_cheat {
         limitations.push(format!(
@@ -198,7 +259,8 @@ pub fn report(game: &Game, gpus: &[Gpu]) -> Report {
         if game.candidates.is_empty() && game.executable.is_none() && game.launchers.iter().any(|l| l.tool.is_some()) {
             Check::new(State::Unsupported, "The game's files were not found. Is it still installed?")
         } else if game.candidates.is_empty() && game.executable.is_none() {
-            Check::new(State::Unsupported, "There is no Windows executable; this may be a native Linux game")
+            let native = if DLL_OVERRIDES { "; this may be a native Linux game" } else { "" };
+            Check::new(State::Unsupported, format!("There is no Windows executable{native}"))
         } else if game.executable.is_none() {
             Check::new(State::Unknown, "Several executables are possible. Choose the one that runs the game")
         } else if gpu.state == State::Unsupported {

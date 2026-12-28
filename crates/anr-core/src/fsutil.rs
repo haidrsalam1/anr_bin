@@ -1,5 +1,6 @@
 //! Filesystem helpers: atomic writes, hashing and logged removal.
 use crate::error::{Error, IoContext, Result};
+use crate::platform;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
@@ -41,7 +42,7 @@ pub fn create_dir(path: &Path) -> Result<()> {
 
 /// Replaces `path` in one step. Follows a symbolic link to its target and keeps the permissions.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let target: PathBuf = fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let target: PathBuf = platform::canonicalize(path).unwrap_or_else(|_| path.into());
     let dir = target.parent().ok_or_else(|| Error::format(path, "has no parent directory"))?;
     create_dir(dir)?;
     let mut temp =
