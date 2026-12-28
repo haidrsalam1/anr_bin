@@ -1,0 +1,9 @@
+# Builds the Windows version on Linux: a cross compiler, NSIS for the installer, and GTK for Windows from MSYS2.
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf install -y --setopt=install_weak_deps=False \
+    rust cargo clippy rust-std-static-x86_64-pc-windows-gnu ucrt64-gcc ucrt64-gcc-c++ gcc cmake nasm \
+    mingw32-nsis python3 zstd tar glib2-devel librsvg2-tools ImageMagick pkgconf-pkg-config \
+    && dnf clean all
+COPY msys2.py /
+RUN python3 -I /msys2.py /win mingw-w64-ucrt-x86_64-libadwaita mingw-w64-ucrt-x86_64-librsvg \
+    mingw-w64-ucrt-x86_64-adwaita-icon-theme

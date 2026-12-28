@@ -9,9 +9,9 @@ const APP: &str = "anr-manager";
 pub struct Paths {
     /// Home directory.
     pub home: PathBuf,
-    /// `$XDG_CONFIG_HOME`.
+    /// `$XDG_CONFIG_HOME`, on Windows `%APPDATA%`.
     pub config_home: PathBuf,
-    /// `$XDG_DATA_HOME`.
+    /// `$XDG_DATA_HOME`, on Windows `%LOCALAPPDATA%`.
     pub data_home: PathBuf,
     /// `$XDG_CACHE_HOME`.
     pub cache_home: PathBuf,
@@ -27,10 +27,34 @@ impl Paths {
     /// The real locations, from the environment. `None` without a home directory.
     pub fn from_env() -> Option<Self> {
         let home = std::env::home_dir().filter(|h| h.is_absolute())?;
+        Some(Self::from_home(home))
+    }
+
+    #[cfg(windows)]
+    fn from_home(home: PathBuf) -> Self {
+        let folder = |var: &str, default: &str| {
+            let path = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute());
+            path.unwrap_or_else(|| home.join(default))
+        };
+        let local = folder("LOCALAPPDATA", "AppData\\Local");
+        // The last three are only read on Linux.
+        Self {
+            config_home: folder("APPDATA", "AppData\\Roaming"),
+            cache_home: local.join(APP).join("cache"),
+            data_home: local,
+            home,
+            proc: PathBuf::new(),
+            sys: PathBuf::new(),
+            usr_share: PathBuf::new(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn from_home(home: PathBuf) -> Self {
         let xdg = |var: &str, default: &str| {
             std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(default))
         };
-        Some(Self {
+        Self {
             config_home: xdg("XDG_CONFIG_HOME", ".config"),
             data_home: xdg("XDG_DATA_HOME", ".local/share"),
             cache_home: xdg("XDG_CACHE_HOME", ".cache"),
@@ -38,7 +62,7 @@ impl Paths {
             proc: "/proc".into(),
             sys: "/sys".into(),
             usr_share: "/usr/share".into(),
-        })
+        }
     }
 
     /// All roots inside `root`, for tests.
@@ -75,7 +99,7 @@ impl Paths {
     pub fn expand(&self, path: &str) -> PathBuf {
         match path.strip_prefix('~') {
             Some("") => self.home.clone(),
-            Some(rest) if rest.starts_with('/') => self.home.join(&rest[1..]),
+            Some(rest) if rest.starts_with(['/', std::path::MAIN_SEPARATOR]) => self.home.join(&rest[1..]),
             _ => path.into(),
         }
     }

@@ -1,6 +1,6 @@
 # Builds the package from this source tree: cd packaging && makepkg -f
 pkgname=anr_bin
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Install and manage Apex Neural Rendering frame generation for PC games"
 url="https://github.com/haidrsalam1/anr_bin"

@@ -1,4 +1,5 @@
 //! The error type shared by every module.
+use crate::model::LauncherKind;
 use std::path::{Path, PathBuf};
 
 /// Result with the core [`Error`].
@@ -30,7 +31,21 @@ pub enum Error {
     GameRunning(String),
     /// A launcher that would overwrite our edit is running.
     #[error("{0} is running and would overwrite its settings. Close it and try again; nothing was changed")]
-    LauncherRunning(String),
+    LauncherRunning(LauncherKind),
+    /// The game ended at the start, in a Proton build in which ANR is known to crash.
+    #[error(
+        "the game ended right after its start. It uses Proton build {build}, in which ANR's OptiScaler is known to \
+         crash. Choose another Proton version for this game"
+    )]
+    CrashingProton {
+        /// The build.
+        build: String,
+        /// An installed version that does not have the problem, by Steam's name for it.
+        replacement: Option<String>,
+    },
+    /// The game ended right after it was started.
+    #[error("{0}")]
+    GameEnded(String),
     /// The launch configuration cannot be edited safely.
     #[error("cannot change the launch settings automatically: {0}")]
     ConfigUnsupported(String),
@@ -82,6 +97,7 @@ pub enum Error {
     /// A recovery point is missing or damaged.
     #[error("recovery point: {0}")]
     Backup(String),
+    #[cfg(not(windows))]
     /// The Lutris database cannot be read.
     #[error("Lutris database: {0}")]
     Database(#[from] rusqlite::Error),

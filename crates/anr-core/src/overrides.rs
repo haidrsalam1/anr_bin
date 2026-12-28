@@ -114,6 +114,16 @@ fn unquote(raw: &str) -> Result<String> {
     Ok(inner.to_owned())
 }
 
+/// A starter in the launch options that deletes ANR's files whenever the game starts.
+///
+/// Seen with GOverlay 2.1.1: with its OptiScaler switch off, `bgmod` (also linked as `fgmod`) takes every `OptiScaler`
+/// folder and `OptiScaler.ini` for its own leftovers and deletes them. With the switch on it installs its own.
+fn deleting_wrapper(options: &str) -> Option<&'static str> {
+    let head = options.split(COMMAND).next().unwrap_or(options);
+    let mut words = head.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+    words.find_map(|word| ["bgmod", "fgmod"].into_iter().find(|w| word.rsplit('/').next() == Some(w)))
+}
+
 /// The override value set in Steam launch options.
 pub fn value_in_options(options: &str) -> Result<Option<String>> {
     Ok(analyse(options)?.map(|a| a.value))
@@ -121,6 +131,12 @@ pub fn value_in_options(options: &str) -> Result<Option<String>> {
 
 /// Steam launch options with ANR's override added; everything else is kept.
 pub fn merge_options(options: &str, dll: &str) -> Result<String> {
+    if let Some(name) = deleting_wrapper(options) {
+        return Err(unsupported(format!(
+            "the game starts through GOverlay's {name}, which deletes ANR's files at every start. Take it out of the \
+             game's launch options. To show the frame rate, use mangohud %command% instead"
+        )));
+    }
     if let Some(found) = analyse(options)? {
         let value = merge(&found.value, dll)?;
         if value == found.value {
@@ -168,6 +184,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_starter_that_deletes_anr_is_refused() {
+        for options in
+            ["\"/home/a b/goverlay/bgmod/bgmod\" %command%", "~/fgmod/fgmod %command%", "A=1 bgmod %command%"]
+        {
+            let error = merge_options(options, "version").unwrap_err().to_string();
+            assert!(error.contains("GOverlay"), "{options}: {error}");
+            // Taking ANR's setting out must still work.
+            assert_eq!(remove_options(options, "version").unwrap(), options);
+        }
+        for options in ["mangohud %command%", "%command% bgmod", "/opt/mybgmod/other %command%"] {
+            assert!(merge_options(options, "version").is_ok(), "{options}");
+        }
+    }
+
+    #[test]
     fn merges_values() {
         assert_eq!(merge("", "dxgi").unwrap(), "dxgi=n,b");
         assert_eq!(merge("d3d11=n;", "dxgi").unwrap(), "d3d11=n;dxgi=n,b");
@@ -196,7 +227,7 @@ mod tests {
                 r#"A=1 WINEDLLOVERRIDES="winmm=n,b;dxgi=n,b" %command%"#.into(),
             ),
             ("WINEDLLOVERRIDES=winmm=n,b %command%", r#"WINEDLLOVERRIDES="winmm=n,b;dxgi=n,b" %command%"#.into()),
-            (r#""/a b/bgmod" %command%"#, r#"WINEDLLOVERRIDES="dxgi=n,b" "/a b/bgmod" %command%"#.into()),
+            (r#""/a b/wrapper" %command%"#, r#"WINEDLLOVERRIDES="dxgi=n,b" "/a b/wrapper" %command%"#.into()),
         ];
         for (before, after) in cases {
             assert_eq!(merge_options(before, "dxgi").unwrap(), after);

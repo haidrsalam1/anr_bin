@@ -1,5 +1,8 @@
 //! anr_bin: installs and manages Apex Neural Rendering frame generation for PC games.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod app;
+#[cfg(not(windows))]
+mod cli;
 mod dialogs;
 mod pages;
 mod widgets;
@@ -11,10 +14,32 @@ use std::process::ExitCode;
 /// Application id, also the name of the desktop entry and icon.
 const APP_ID: &str = "io.github.anr_manager.AnrManager";
 
+/// Measuring needs MangoHud and the sensors of Linux.
+#[cfg(windows)]
+mod cli {
+    use anr_core::{paths::Paths, settings::Settings};
+
+    pub const HELP: &str = "anr_bin: install and manage ANR frame generation. Without arguments the window opens.\n\n  \
+                            --version, --help";
+
+    pub fn run(args: &[String], _: &Paths, _: &Settings) -> Option<Result<(), String>> {
+        let option = args.first().filter(|a| a.starts_with('-'))?;
+        Some(Err(format!("unknown option {option}. See: anr_bin --help")))
+    }
+}
+
 fn main() -> ExitCode {
-    if std::env::args().any(|a| a == "--version") {
-        println!("anr_bin {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    match args.first().map(String::as_str) {
+        Some("--version") => {
+            println!("anr_bin {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Some("--help" | "-h") => {
+            println!("{}", cli::HELP);
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
     }
     if anr_core::is_root() {
         eprintln!("anr_bin must not run as root. Start it as the user who owns the games.");
@@ -34,6 +59,16 @@ fn main() -> ExitCode {
         eprintln!("No log file: {e}");
     }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "started");
+
+    if let Some(result) = cli::run(&args, &paths, &settings) {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     // Operations run on worker threads and may block on files.
     let _ = relm4::RELM_THREADS.set(4);

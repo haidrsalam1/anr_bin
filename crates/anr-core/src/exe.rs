@@ -2,6 +2,7 @@
 //!
 //! Launchers often name a small starter. ANR has to sit beside the program that creates the swapchain, so all
 //! executables are ranked. If two folders are equally plausible, nothing is selected and the user chooses.
+use crate::platform::canonicalize;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -57,7 +58,7 @@ pub struct Ranking {
 
 /// Ranks the executables in `dir`. `hint` is what the launcher starts.
 pub fn rank(dir: &Path, name: &str, hint: Option<&Path>) -> Ranking {
-    let hint = hint.and_then(|h| h.canonicalize().ok());
+    let hint = hint.and_then(|h| canonicalize(h).ok());
     let mut scored: Vec<(i64, PathBuf)> = WalkDir::new(dir)
         .max_depth(MAX_DEPTH)
         .follow_links(false)
@@ -73,7 +74,7 @@ pub fn rank(dir: &Path, name: &str, hint: Option<&Path>) -> Ranking {
         .collect();
     if let Some(hint) = &hint
         && hint.is_file()
-        && !scored.iter().any(|(_, p)| p.canonicalize().is_ok_and(|p| p == *hint))
+        && !scored.iter().any(|(_, p)| canonicalize(p).is_ok_and(|p| p == *hint))
     {
         scored.push((score(dir, hint, name, Some(hint)), hint.clone()));
     }
@@ -94,7 +95,7 @@ fn letters(text: &str) -> String {
 
 fn score(root: &Path, path: &Path, name: &str, hint: Option<&Path>) -> i64 {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
-    let is_hint = hint.is_some() && path.canonicalize().ok().as_deref() == hint;
+    let is_hint = hint.is_some() && canonicalize(path).ok().as_deref() == hint;
     let mut score = 10;
     // The Unreal Engine names the real game like this; the .exe in the root only starts it.
     if stem.ends_with("-win64-shipping") || stem.ends_with("-wingdk-shipping") {
@@ -146,7 +147,7 @@ mod tests {
         let dir = game(files);
         let hint = hint.map(|h| dir.path().join(h));
         let selected = rank(dir.path(), name, hint.as_deref()).selected?;
-        Some(selected.strip_prefix(dir.path()).unwrap().to_string_lossy().into())
+        Some(selected.strip_prefix(dir.path()).unwrap().to_string_lossy().replace('\\', "/"))
     }
 
     #[test]

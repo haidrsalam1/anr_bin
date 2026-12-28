@@ -1,5 +1,6 @@
 //! Runs the real packages from GitHub on mock games in a temporary directory. Needs the network:
 //! `cargo test -p anr-core --test official -- --ignored`
+#![cfg(unix)]
 mod common;
 use anr_core::engine::{Engine, InstallOptions, LaunchSetup};
 use anr_core::optiscaler::{self, Detected};
@@ -31,6 +32,10 @@ async fn official_packages_install_and_uninstall_cleanly() {
         std::fs::copy(full.join(name), addon.join(name)).unwrap();
     }
     engine.install(&world.game("Alpha"), &release, &options, &|_| ()).await.expect("reinstall");
+    let other = InstallOptions { proxy: Some("version.dll".into()), ..Default::default() };
+    engine.install(&world.game("Alpha"), &release, &other, &|_| ()).await.expect("another name");
+    assert!(full.join("version.dll").exists() && !full.join("dxgi.dll").exists());
+    assert_eq!(engine.verify(&world.game("Alpha")).unwrap(), Vec::<String>::new());
     engine.remove(&world.game("Alpha"), LaunchSetup::Automatic, &|_| ()).await.unwrap();
     assert!((snapshot(&full), read(&world.local_config())) == before, "removal must leave no trace");
 
